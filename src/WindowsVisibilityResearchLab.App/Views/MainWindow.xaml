@@ -22,7 +22,7 @@
             <DockPanel>
                 <StackPanel DockPanel.Dock="Top" Margin="16,18,16,12">
                     <TextBlock Text="Windows Visibility" FontSize="16" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
-                    <TextBlock Text="Research Lab v1.0" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                    <TextBlock Text="Research Lab v1.3" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
                 </StackPanel>
 
                 <Border DockPanel.Dock="Bottom"

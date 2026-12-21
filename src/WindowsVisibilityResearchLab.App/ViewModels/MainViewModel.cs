@@ -445,7 +445,7 @@ public sealed class MainViewModel : ObservableObject, IDisposable
 
     private void RefreshEnvironment()
     {
-        EnvironmentInfo = _envService.GetSnapshot("1.0.0");
+        EnvironmentInfo = _envService.GetSnapshot(ExperimentResult.CurrentAppVersion);
         Monitors.Clear();
         foreach (var mon in _envService.GetMonitors())
         {

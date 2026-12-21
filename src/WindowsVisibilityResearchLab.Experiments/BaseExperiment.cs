@@ -64,7 +64,7 @@ public abstract class BaseExperiment : IExperiment
 
     protected string GetWindowsVersionLabel()
     {
-        var snap = EnvironmentInfo.GetSnapshot("1.0.0");
+        var snap = EnvironmentInfo.GetSnapshot(ExperimentResult.CurrentAppVersion);
         return $"{snap.WindowsVersion} (Build {snap.WindowsBuild})";
     }
 }

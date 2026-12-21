@@ -1,6 +1,6 @@
-# Windows Visibility Research Lab
+# Windows Visibility Research Lab (v1.3.0)
 
-A modular C#/.NET WPF desktop application for studying Windows overlay behavior, window visibility, screen-capture APIs (`SetWindowDisplayAffinity`, `BitBlt`, `PrintWindow`), global hotkey backends (`RegisterHotKey` vs `WM_INPUT`), read-only process metadata, .NET single-file packaging, DPAPI credential protection, and security observability.
+A full-black (`#000000`) floating AI coding & visibility research overlay for Windows 10/11 (x64) with multi-provider LLM streaming (**OpenRouter**, **NVIDIA NIM**, **Groq**, **Google Gemini**), layered text capture (**CDP DOM → UI Automation → Windows OCR**), targeted region/window screenshot capture, global shortcuts, and a 10-page Windows internals Research Lab dashboard.
 
 > **SDK Note:** Built targeting `.NET 9` (`net9.0` / `net9.0-windows`) because `.NET 9.0.312` is installed in this environment.
 
@@ -26,6 +26,7 @@ To also remove saved settings, logs, reports, and DPAPI secrets (`%LOCALAPPDATA%
 
 ## Documentation
 
+- [Changelog (v1.3.0)](CHANGELOG.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Windows APIs](docs/WINDOWS_APIS.md)
 - [Experiments Guide](docs/EXPERIMENTS.md)

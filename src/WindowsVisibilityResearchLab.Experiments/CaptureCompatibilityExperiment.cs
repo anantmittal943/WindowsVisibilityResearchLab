@@ -63,7 +63,7 @@ public sealed class CaptureCompatibilityExperiment : BaseExperiment
             }
 
             var hwnd = _sampleWindow.EnsureHandle();
-            var dpiScale = EnvironmentInfo.GetSnapshot("1.0.0").DpiScale;
+            var dpiScale = EnvironmentInfo.GetSnapshot(ExperimentResult.CurrentAppVersion).DpiScale;
             int left = (int)Math.Round(_sampleWindow.Left * dpiScale);
             int top = (int)Math.Round(_sampleWindow.Top * dpiScale);
             int width = Math.Max(100, (int)Math.Round(_sampleWindow.ActualWidth * dpiScale));
