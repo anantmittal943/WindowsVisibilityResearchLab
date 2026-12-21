@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { background: #000000; color: #FFFFFF; font-family: Segoe UI, sans-serif; width: 260px; padding: 12px; margin: 0; }
+    h3 { margin: 0 0 8px 0; font-size: 14px; color: #3B82F6; }
+    p { font-size: 12px; color: #A0A0A0; margin: 0 0 10px 0; }
+    button { width: 100%; padding: 8px; margin-bottom: 8px; background: #2563EB; color: #FFF; border: 1px solid #3B82F6; border-radius: 5px; cursor: pointer; font-size: 12px; }
+    button.secondary { background: #101010; border-color: #252525; }
+    #status { font-size: 11px; color: #A0A0A0; word-break: break-word; }
+  </style>
+</head>
+<body>
+  <h3>Visibility Lab Bridge</h3>
+  <p>Explicitly captures visible text &amp; tab screenshot only when clicked.</p>
+  <button id="captureBtn">Capture Page + Screenshot</button>
+  <div id="status">Ready.</div>
+  <script src="popup.js"></script>
+</body>
+</html>

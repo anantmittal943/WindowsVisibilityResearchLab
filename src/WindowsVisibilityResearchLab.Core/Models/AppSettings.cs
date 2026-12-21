@@ -44,6 +44,8 @@ public sealed class CaptureSettings
 {
     public DisplayAffinityMode DefaultAffinity { get; set; } = DisplayAffinityMode.None;
     public CaptureMethod PreferredCaptureMethod { get; set; } = CaptureMethod.DesktopBitBlt;
+    public TextCaptureBackendKind PreferredTextBackend { get; set; } = TextCaptureBackendKind.Automatic;
+    public ScreenshotBackendKind PreferredScreenshotBackend { get; set; } = ScreenshotBackendKind.Automatic;
     public ScreenshotCaptureMode PreferredScreenshotMode { get; set; } = ScreenshotCaptureMode.SelectedRegion;
     public int CdpRemoteDebuggingPort { get; set; } = 9222;
     public bool AutoSubmitOnCapture { get; set; } = false;

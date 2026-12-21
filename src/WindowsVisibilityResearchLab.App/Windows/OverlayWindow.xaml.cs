@@ -9,6 +9,7 @@ namespace WindowsVisibilityResearchLab.App.Windows;
 
 public partial class OverlayWindow : Window
 {
+    private const uint WsExToolWindow = 0x00000080;
     private const uint WsExNoActivate = 0x08000000;
     private readonly OverlayViewModel _viewModel;
     private readonly ISettingsService _settingsService;
@@ -61,6 +62,20 @@ public partial class OverlayWindow : Window
             {
                 Topmost = _viewModel.IsTopmost;
                 _settingsService.Current.Overlay.Topmost = _viewModel.IsTopmost;
+                if (IsLoaded) _windowBehaviorService.SetTopmost(Handle, _viewModel.IsTopmost);
+            }
+            else if (e.PropertyName == nameof(OverlayViewModel.IsPassiveMode))
+            {
+                _settingsService.Current.Overlay.NonActivating = _viewModel.IsPassiveMode;
+                if (IsLoaded)
+                {
+                    _windowBehaviorService.ApplyExtendedStyle(Handle, WsExNoActivate, _viewModel.IsPassiveMode);
+                    if (!_viewModel.IsPassiveMode)
+                    {
+                        Activate();
+                        PromptInputBox.Focus();
+                    }
+                }
             }
         };
 
@@ -106,12 +121,16 @@ public partial class OverlayWindow : Window
 
         if (IsLoaded)
         {
+            _windowBehaviorService.ApplyExtendedStyle(Handle, WsExToolWindow, true);
             _windowBehaviorService.ApplyExtendedStyle(Handle, WsExNoActivate, ov.NonActivating);
         }
         else
         {
             SourceInitialized += (_, _) =>
+            {
+                _windowBehaviorService.ApplyExtendedStyle(Handle, WsExToolWindow, true);
                 _windowBehaviorService.ApplyExtendedStyle(Handle, WsExNoActivate, ov.NonActivating);
+            };
         }
     }
 

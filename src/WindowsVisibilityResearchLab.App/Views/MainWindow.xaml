@@ -561,6 +561,100 @@
                     <TextBlock Grid.Row="2" Text="{Binding ReportStatusMessage}" Foreground="{StaticResource AccentBrush}" TextWrapping="Wrap" />
                 </Grid>
             </TabItem>
+
+            <!-- 11. Capture Testing Lab -->
+            <TabItem Header="Capture Testing Lab">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,10">
+                            <TextBlock Text="Capture Testing Lab" FontSize="22" FontWeight="Bold" />
+                            <Button Content="Export Diagnostics (JSON + PNG)" Command="{Binding ExportCaptureDiagnosticsCommand}" HorizontalAlignment="Right" />
+                        </DockPanel>
+
+                        <Border Style="{StaticResource CardBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Text Capture Methods (Independent Tests)" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,8" />
+                                <WrapPanel>
+                                    <Button Content="Test CDP Connection" Command="{Binding TestCdpConnectionCommand}" Margin="0,0,6,6" />
+                                    <Button Content="Launch CDP Chrome (127.0.0.1)" Style="{StaticResource PrimaryButtonStyle}" Command="{Binding LaunchCdpChromeCommand}" Margin="0,0,6,6" />
+                                    <Button Content="Test CDP DOM" Command="{Binding TestTextBackendCommand}" CommandParameter="Cdp" Margin="0,0,6,6" />
+                                    <Button Content="Test Chrome Extension" Command="{Binding TestTextBackendCommand}" CommandParameter="ChromeExtension" Margin="0,0,6,6" />
+                                    <Button Content="Test UI Automation" Command="{Binding TestTextBackendCommand}" CommandParameter="UiAutomation" Margin="0,0,6,6" />
+                                    <Button Content="Test MSAA" Command="{Binding TestTextBackendCommand}" CommandParameter="Msaa" Margin="0,0,6,6" />
+                                    <Button Content="Test Windows OCR" Command="{Binding TestTextBackendCommand}" CommandParameter="WindowsOcr" Margin="0,0,6,6" />
+                                    <Button Content="Test Tesseract OCR" Command="{Binding TestTextBackendCommand}" CommandParameter="TesseractOcr" Margin="0,0,6,6" />
+                                    <Button Content="Test PaddleOCR" Command="{Binding TestTextBackendCommand}" CommandParameter="PaddleOcr" Margin="0,0,6,6" />
+                                    <Button Content="Test Clipboard" Command="{Binding TestTextBackendCommand}" CommandParameter="Clipboard" Margin="0,0,6,6" />
+                                </WrapPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Style="{StaticResource CardBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Screenshot Backends (Independent Tests + Black-Image Detection)" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,8" />
+                                <WrapPanel>
+                                    <Button Content="Test Windows.Graphics.Capture" Command="{Binding TestScreenshotBackendCommand}" CommandParameter="WindowsGraphicsCapture" Margin="0,0,6,6" />
+                                    <Button Content="Test DXGI Desktop Duplication" Command="{Binding TestScreenshotBackendCommand}" CommandParameter="DxgiDesktopDuplication" Margin="0,0,6,6" />
+                                    <Button Content="Test PrintWindow" Command="{Binding TestScreenshotBackendCommand}" CommandParameter="PrintWindow" Margin="0,0,6,6" />
+                                    <Button Content="Test GDI BitBlt" Command="{Binding TestScreenshotBackendCommand}" CommandParameter="GdiBitBlt" Margin="0,0,6,6" />
+                                    <Button Content="Test CDP Browser Screenshot" Command="{Binding TestScreenshotBackendCommand}" CommandParameter="CdpBrowserScreenshot" Margin="0,0,6,6" />
+                                    <Button Content="Test Extension Screenshot" Command="{Binding TestScreenshotBackendCommand}" CommandParameter="ChromeExtensionScreenshot" Margin="0,0,6,6" />
+                                </WrapPanel>
+                                <TextBlock Text="{Binding LabCaptureStatus}" Foreground="{StaticResource AccentBrush}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Border Grid.Column="0" Style="{StaticResource CardBorderStyle}" Margin="0,0,6,0">
+                                <StackPanel>
+                                    <TextBlock Text="Extracted Text Preview" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <TextBox Text="{Binding LabTextPreview, Mode=OneWay}" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11.5" Height="180" VerticalScrollBarVisibility="Auto" />
+                                </StackPanel>
+                            </Border>
+                            <Border Grid.Column="1" Style="{StaticResource CardBorderStyle}">
+                                <StackPanel>
+                                    <TextBlock Text="Captured Screenshot Preview" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                    <Border Background="{StaticResource BgPrimaryBrush}" BorderBrush="{StaticResource BorderBrushDefault}" BorderThickness="1" Height="180">
+                                        <Image Source="{Binding LabImagePreview}" Stretch="Uniform" />
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <Border Style="{StaticResource CardBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="Comparison Results" FontWeight="SemiBold" Margin="0,0,0,6" />
+                                <DataGrid ItemsSource="{Binding CaptureAttempts}"
+                                          AutoGenerateColumns="False"
+                                          IsReadOnly="True"
+                                          MaxHeight="240"
+                                          Background="{StaticResource BgPrimaryBrush}"
+                                          Foreground="{StaticResource TextPrimaryBrush}"
+                                          RowBackground="{StaticResource BgSecondaryBrush}"
+                                          AlternatingRowBackground="{StaticResource BgElevatedBrush}"
+                                          BorderBrush="{StaticResource BorderBrushDefault}"
+                                          HeadersVisibility="Column">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Method" Binding="{Binding Method}" Width="130" />
+                                        <DataGridTextColumn Header="Browser" Binding="{Binding Browser}" Width="80" />
+                                        <DataGridTextColumn Header="Process" Binding="{Binding ActiveProcess}" Width="85" />
+                                        <DataGridTextColumn Header="Window" Binding="{Binding ActiveWindow}" Width="140" />
+                                        <DataGridTextColumn Header="Chars" Binding="{Binding ExtractedCharacters}" Width="55" />
+                                        <DataGridTextColumn Header="Dimensions" Binding="{Binding ScreenshotDimensions}" Width="90" />
+                                        <DataGridTextColumn Header="ms" Binding="{Binding DurationMs}" Width="50" />
+                                        <DataGridTextColumn Header="Result" Binding="{Binding Result}" Width="70" />
+                                        <DataGridTextColumn Header="Error" Binding="{Binding Error}" Width="*" />
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
         </TabControl>
     </Grid>
 </Window>

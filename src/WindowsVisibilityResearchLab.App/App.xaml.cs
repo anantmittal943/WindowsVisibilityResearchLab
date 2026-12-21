@@ -132,6 +132,9 @@ public partial class App : Application
         services.AddSingleton<IEnvironmentInfoService, EnvironmentInfoService>();
         services.AddSingleton<IWindowBehaviorService, WindowBehaviorService>();
         services.AddSingleton<IScreenCaptureService, ScreenCaptureService>();
+        services.AddSingleton<ICdpService, CdpClientService>();
+        services.AddSingleton<ExtensionBridgeService>();
+        services.AddSingleton<IScreenshotBackendService, ScreenshotBackendService>();
         services.AddSingleton<ITextCaptureService, TextCaptureService>();
         services.AddSingleton<RegisterHotKeyBackend>();
         services.AddSingleton<RawInputHotkeyBackend>();

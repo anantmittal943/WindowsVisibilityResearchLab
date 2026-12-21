@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Windows Visibility Research Lab Companion",
+  "version": "1.3.0",
+  "description": "Explicit user-triggered DOM and tab screenshot capture bridge for Windows Visibility Research Lab.",
+  "permissions": ["activeTab", "scripting", "nativeMessaging"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Capture Active Page to Visibility Lab"
+  }
+}

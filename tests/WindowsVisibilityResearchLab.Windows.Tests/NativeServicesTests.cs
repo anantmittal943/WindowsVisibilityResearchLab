@@ -117,4 +117,79 @@ public sealed class NativeServicesTests
             Assert.NotEqual(0u, vk);
         }
     }
+
+    [Fact]
+    public void CdpClientService_ParsesAndMatchesBestPageTarget()
+    {
+        const string json = """
+            [
+              { "id": "1", "type": "page", "title": "DevTools", "url": "devtools://devtools/bundled/inspector.html", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/1" },
+              { "id": "2", "type": "page", "title": "Two Sum - Practice", "url": "https://example.edu/practice/two-sum", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/2" }
+            ]
+            """;
+
+        var targets = CdpClientService.ParseTargets(json);
+        var matched = CdpClientService.MatchBestPageTarget(targets, "Two Sum - Practice - Google Chrome");
+
+        Assert.NotNull(matched);
+        Assert.Equal("2", matched!.Id);
+        Assert.Equal("https://example.edu/practice/two-sum", matched.Url);
+    }
+
+    [Fact]
+    public void CdpClientService_ParsesStructuredDomAndEditorPayload()
+    {
+        const string payload = """
+            {
+              "title": "Two Sum",
+              "url": "https://example.edu/two-sum",
+              "headings": "Two Sum Problem",
+              "content": "Given an array of integers nums and target, return indices.",
+              "editorCode": "def twoSum(nums, target):\n    pass",
+              "editorKind": "Monaco",
+              "editorDetected": true,
+              "editorPartial": false,
+              "inaccessibleFrames": 0
+            }
+            """;
+
+        var diag = new Core.Models.CaptureDiagnostics();
+        var res = CdpClientService.ParseDomExtractionPayload(payload, "Two Sum", "", diag, 15);
+
+        Assert.True(res.Success);
+        Assert.Equal(Core.Models.TextCaptureSource.BrowserDom, res.SourceUsed);
+        Assert.True(diag.EditorDetected);
+        Assert.Contains("Monaco", res.Text);
+        Assert.Contains("def twoSum", res.Text);
+    }
+
+    [Fact]
+    public void ImageContentValidator_DistinguishesDeadBlackFrameFromDarkUi()
+    {
+        // 1. Dead black frame (all zeros)
+        byte[] black = new byte[40 * 40 * 4];
+        for (int i = 3; i < black.Length; i += 4) black[i] = 255;
+        var blackAnalysis = ImageContentValidator.AnalyzeBgraPixels(black, 40, 40);
+        Assert.True(blackAnalysis.IsLikelyBlackOrBlank);
+
+        // 2. Dark UI (#000000 background with bright text pixels)
+        byte[] darkUi = new byte[40 * 40 * 4];
+        for (int i = 3; i < darkUi.Length; i += 4) darkUi[i] = 255;
+        for (int i = 0; i < darkUi.Length / 10; i += 4)
+        {
+            darkUi[i] = 245;
+            darkUi[i + 1] = 245;
+            darkUi[i + 2] = 245;
+        }
+        var darkUiAnalysis = ImageContentValidator.AnalyzeBgraPixels(darkUi, 40, 40);
+        Assert.False(darkUiAnalysis.IsLikelyBlackOrBlank);
+    }
+
+    [Fact]
+    public void MsaaTextCaptureBackend_ZeroHandle_FailsGracefully()
+    {
+        var res = MsaaTextCaptureBackend.Extract(nint.Zero, "Test", "chrome");
+        Assert.False(res.Success);
+        Assert.False(string.IsNullOrWhiteSpace(res.SourceDescription));
+    }
 }

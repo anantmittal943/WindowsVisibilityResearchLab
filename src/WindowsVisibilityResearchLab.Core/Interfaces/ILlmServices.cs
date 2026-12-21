@@ -51,6 +51,7 @@ public interface ITextCaptureService
     Task<TextCaptureResult> CaptureAsync(
         nint excludeHwnd = 0,
         byte[]? regionImagePngForOcr = null,
+        TextCaptureBackendKind preferredBackend = TextCaptureBackendKind.Automatic,
         CancellationToken cancellationToken = default);
 
     Task<(bool Success, string Text, string? Error)> RunOcrOnPngAsync(
@@ -59,5 +60,26 @@ public interface ITextCaptureService
 
     Task<(bool Success, string Text, string SourceDescription)> CaptureForegroundTextAsync(
         nint excludeHwnd = 0,
+        CancellationToken cancellationToken = default);
+}
+
+public interface ICdpService
+{
+    Task<(bool Available, string? VersionInfo, string? Error)> CheckVersionAsync(int port, CancellationToken cancellationToken = default);
+    Task<TextCaptureResult> ExtractActivePageAsync(int port, string? preferredWindowTitle, CancellationToken cancellationToken = default);
+    Task<ScreenshotBackendResult> CapturePageScreenshotAsync(int port, string? preferredWindowTitle, bool fullPage = false, CancellationToken cancellationToken = default);
+    (bool Launched, string Message) LaunchDedicatedChrome(int port);
+}
+
+public interface IScreenshotBackendService
+{
+    Task<ScreenshotBackendResult> CaptureAsync(
+        ScreenshotBackendKind backend,
+        ScreenshotCaptureMode mode,
+        nint excludeHwnd,
+        int regionLeft = 0,
+        int regionTop = 0,
+        int regionWidth = 0,
+        int regionHeight = 0,
         CancellationToken cancellationToken = default);
 }

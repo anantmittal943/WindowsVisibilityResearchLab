@@ -92,7 +92,9 @@ public sealed class OverlayViewModel : ObservableObject
     private readonly ISettingsService _settingsService;
     private readonly ISecretStore _secretStore;
     private readonly IScreenCaptureService _captureService;
+    private readonly IScreenshotBackendService _screenshotBackendService;
     private readonly ITextCaptureService _textCaptureService;
+    private readonly ICdpService _cdpService;
     private readonly ILabLogger _logger;
 
     private string _selectedProviderId = "OpenRouter";
@@ -106,6 +108,8 @@ public sealed class OverlayViewModel : ObservableObject
     private bool _showDiagnostics;
     private string _diagnosticsSummary = "No capture run yet.";
 
+    private TextCaptureBackendKind _selectedTextBackend = TextCaptureBackendKind.Automatic;
+    private ScreenshotBackendKind _selectedScreenshotBackend = ScreenshotBackendKind.Automatic;
     private ScreenshotCaptureMode _selectedScreenshotMode = ScreenshotCaptureMode.SelectedRegion;
     private byte[]? _attachedScreenshotPng;
     private BitmapImage? _attachedScreenshotPreview;
@@ -115,6 +119,7 @@ public sealed class OverlayViewModel : ObservableObject
     private bool _isGenerating;
     private bool _isCollapsed;
     private bool _isCompactMode;
+    private bool _isPassiveMode;
     private bool _isTopmost = true;
     private double _opacity = 0.95;
     private string _generationStatus = "Ready";
@@ -129,7 +134,9 @@ public sealed class OverlayViewModel : ObservableObject
         ISettingsService settingsService,
         ISecretStore secretStore,
         IScreenCaptureService captureService,
+        IScreenshotBackendService screenshotBackendService,
         ITextCaptureService textCaptureService,
+        ICdpService cdpService,
         ILabLogger logger)
     {
         _chatEngine = chatEngine;
@@ -137,7 +144,9 @@ public sealed class OverlayViewModel : ObservableObject
         _settingsService = settingsService;
         _secretStore = secretStore;
         _captureService = captureService;
+        _screenshotBackendService = screenshotBackendService;
         _textCaptureService = textCaptureService;
+        _cdpService = cdpService;
         _logger = logger;
 
         foreach (var id in _providers.Keys)
@@ -166,9 +175,14 @@ public sealed class OverlayViewModel : ObservableObject
         ClearAttachmentCommand = new RelayCommand(_ => ClearScreenshotAttachment());
         RefreshModelsCommand = new AsyncRelayCommand(_ => RefreshModelsAsync());
         CaptureTextCommand = new AsyncRelayCommand(_ => CaptureTextAsync());
-        CaptureScreenshotCommand = new RelayCommand(_ => CaptureScreenshot());
+        CaptureScreenshotCommand = new AsyncRelayCommand(_ => CaptureScreenshotAsync());
         ExtractOcrFromScreenshotCommand = new AsyncRelayCommand(_ => ExtractOcrFromScreenshotAsync(), _ => HasScreenshotAttachment);
         RunRegionOcrFallbackCommand = new AsyncRelayCommand(_ => RunRegionOcrFallbackAsync());
+        LaunchCdpChromeCommand = new RelayCommand(_ =>
+        {
+            var (_, msg) = _cdpService.LaunchDedicatedChrome(_settingsService.Current.Capture.CdpRemoteDebuggingPort);
+            CaptureStatusText = msg;
+        });
         ApplyQuickPromptCommand = new RelayCommand(p => ApplyQuickPrompt(p?.ToString() ?? string.Empty));
         ToggleDiagnosticsCommand = new RelayCommand(_ => ShowDiagnostics = !ShowDiagnostics);
 
@@ -178,6 +192,8 @@ public sealed class OverlayViewModel : ObservableObject
     public ObservableCollection<string> AvailableProviders { get; } = [];
     public ObservableCollection<string> AvailableModels { get; } = [];
     public ObservableCollection<ChatMessageViewModel> Messages { get; } = [];
+    public TextCaptureBackendKind[] TextBackends { get; } = Enum.GetValues<TextCaptureBackendKind>();
+    public ScreenshotBackendKind[] ScreenshotBackends { get; } = Enum.GetValues<ScreenshotBackendKind>();
     public ScreenshotCaptureMode[] ScreenshotModes { get; } =
     [
         ScreenshotCaptureMode.SelectedRegion,
@@ -216,6 +232,32 @@ public sealed class OverlayViewModel : ObservableObject
                     profile.ModelId = value;
                     _ = _settingsService.SaveAsync();
                 }
+            }
+        }
+    }
+
+    public TextCaptureBackendKind SelectedTextBackend
+    {
+        get => _selectedTextBackend;
+        set
+        {
+            if (SetProperty(ref _selectedTextBackend, value))
+            {
+                _settingsService.Current.Capture.PreferredTextBackend = value;
+                _ = _settingsService.SaveAsync();
+            }
+        }
+    }
+
+    public ScreenshotBackendKind SelectedScreenshotBackend
+    {
+        get => _selectedScreenshotBackend;
+        set
+        {
+            if (SetProperty(ref _selectedScreenshotBackend, value))
+            {
+                _settingsService.Current.Capture.PreferredScreenshotBackend = value;
+                _ = _settingsService.SaveAsync();
             }
         }
     }
@@ -259,6 +301,7 @@ public sealed class OverlayViewModel : ObservableObject
     public bool IsGenerating { get => _isGenerating; set => SetProperty(ref _isGenerating, value); }
     public bool IsCollapsed { get => _isCollapsed; set => SetProperty(ref _isCollapsed, value); }
     public bool IsCompactMode { get => _isCompactMode; set => SetProperty(ref _isCompactMode, value); }
+    public bool IsPassiveMode { get => _isPassiveMode; set => SetProperty(ref _isPassiveMode, value); }
     public bool IsTopmost { get => _isTopmost; set => SetProperty(ref _isTopmost, value); }
     public double OverlayOpacity { get => _opacity; set => SetProperty(ref _opacity, value); }
     public string GenerationStatus { get => _generationStatus; set => SetProperty(ref _generationStatus, value); }
@@ -277,9 +320,10 @@ public sealed class OverlayViewModel : ObservableObject
     public RelayCommand ClearAttachmentCommand { get; }
     public AsyncRelayCommand RefreshModelsCommand { get; }
     public AsyncRelayCommand CaptureTextCommand { get; }
-    public RelayCommand CaptureScreenshotCommand { get; }
+    public AsyncRelayCommand CaptureScreenshotCommand { get; }
     public AsyncRelayCommand ExtractOcrFromScreenshotCommand { get; }
     public AsyncRelayCommand RunRegionOcrFallbackCommand { get; }
+    public RelayCommand LaunchCdpChromeCommand { get; }
     public RelayCommand ApplyQuickPromptCommand { get; }
     public RelayCommand ToggleDiagnosticsCommand { get; }
 
@@ -288,6 +332,9 @@ public sealed class OverlayViewModel : ObservableObject
         var settings = _settingsService.Current;
         _opacity = Math.Clamp(settings.Overlay.Opacity, 0.25, 1.0);
         _isTopmost = settings.Overlay.Topmost;
+        _isPassiveMode = settings.Overlay.NonActivating;
+        _selectedTextBackend = settings.Capture.PreferredTextBackend;
+        _selectedScreenshotBackend = settings.Capture.PreferredScreenshotBackend;
         _selectedScreenshotMode = settings.Capture.PreferredScreenshotMode;
 
         var providerId = settings.Providers.ActiveProvider;
@@ -304,6 +351,9 @@ public sealed class OverlayViewModel : ObservableObject
 
         OnPropertyChanged(nameof(OverlayOpacity));
         OnPropertyChanged(nameof(IsTopmost));
+        OnPropertyChanged(nameof(IsPassiveMode));
+        OnPropertyChanged(nameof(SelectedTextBackend));
+        OnPropertyChanged(nameof(SelectedScreenshotBackend));
         OnPropertyChanged(nameof(SelectedScreenshotMode));
         OnPropertyChanged(nameof(SelectedProviderId));
         OnPropertyChanged(nameof(SelectedModelId));
@@ -444,11 +494,11 @@ public sealed class OverlayViewModel : ObservableObject
     private async Task CaptureTextAsync()
     {
         nint hwnd = GetOverlayHandle?.Invoke() ?? nint.Zero;
-        GenerationStatus = "Capturing page/window text...";
+        GenerationStatus = $"Capturing via {SelectedTextBackend}...";
         HasCaptureWarning = false;
         CaptureWarningText = string.Empty;
 
-        var res = await _textCaptureService.CaptureAsync(hwnd);
+        var res = await _textCaptureService.CaptureAsync(hwnd, preferredBackend: SelectedTextBackend);
         UpdateDiagnosticsDisplay(res.Diagnostics);
 
         if (!res.Success)
@@ -457,7 +507,7 @@ public sealed class OverlayViewModel : ObservableObject
             CaptureWarningText = res.Diagnostics.IsTitleOnlyWarning
                 ? $"Only window title was visible ('{res.PageTitle}'). {res.Diagnostics.FailureReason}"
                 : res.SourceDescription;
-            CaptureStatusText = "Text capture incomplete — use Region OCR fallback.";
+            CaptureStatusText = "Text capture incomplete — try Region OCR or CDP Chrome.";
             GenerationStatus = "Capture incomplete";
             return;
         }
@@ -476,7 +526,7 @@ public sealed class OverlayViewModel : ObservableObject
             $"Captured {res.Text.Length} chars via {res.SourceUsed}.");
     }
 
-    private void CaptureScreenshot()
+    private async Task CaptureScreenshotAsync()
     {
         nint overlayHwnd = GetOverlayHandle?.Invoke() ?? nint.Zero;
         HasCaptureWarning = false;
@@ -485,9 +535,9 @@ public sealed class OverlayViewModel : ObservableObject
         try
         {
             HideOverlayForCapture?.Invoke();
-            Thread.Sleep(180);
+            await Task.Delay(160);
 
-            CaptureTestResult res;
+            int regionLeft = 0, regionTop = 0, regionWidth = 0, regionHeight = 0;
             if (SelectedScreenshotMode == ScreenshotCaptureMode.SelectedRegion)
             {
                 if (PromptRegionSelection is null)
@@ -504,39 +554,37 @@ public sealed class OverlayViewModel : ObservableObject
                     return;
                 }
 
-                res = _captureService.CaptureRegionOrWindow(
-                    CaptureMethod.DesktopBitBlt,
-                    nint.Zero,
-                    left, top, width, height,
-                    DisplayAffinityMode.None);
-                ScreenshotBoundsText = $"Selected Region: {width}x{height} px at ({left}, {top})";
-            }
-            else if (SelectedScreenshotMode == ScreenshotCaptureMode.ActiveWindow)
-            {
-                res = _captureService.CaptureActiveWindow(overlayHwnd);
-                ScreenshotBoundsText = res.ObservedVisibility;
-            }
-            else
-            {
-                res = _captureService.CaptureActiveBrowserContent(overlayHwnd);
-                ScreenshotBoundsText = res.ObservedVisibility;
+                // Allow DWM to finish compositing away the selection overlay before capture
+                await Task.Delay(100);
+                regionLeft = left;
+                regionTop = top;
+                regionWidth = width;
+                regionHeight = height;
             }
 
-            if (res.CaptureSucceeded && res.ImagePng is not null)
+            var res = await _screenshotBackendService.CaptureAsync(
+                SelectedScreenshotBackend,
+                SelectedScreenshotMode,
+                overlayHwnd,
+                regionLeft, regionTop, regionWidth, regionHeight);
+
+            if (res.Success && res.ImagePng is not null)
             {
                 _attachedScreenshotPng = res.ImagePng;
                 AttachedScreenshotPreview = BytesToBitmap(res.ImagePng);
                 HasScreenshotAttachment = true;
-                CaptureStatusText = $"Attached {res.ImageWidth}x{res.ImageHeight} PNG ({SelectedScreenshotMode}).";
+                ScreenshotBoundsText = $"{res.Backend} · {res.Width}x{res.Height} ({res.DurationMs} ms)";
+                CaptureStatusText = $"Attached {res.Width}x{res.Height} PNG via {res.Backend}.";
                 GenerationStatus = "Screenshot ready";
                 _logger.Log(LogLevelEntry.Information, "Overlay", "CaptureScreenshot",
-                    $"Captured {res.ImageWidth}x{res.ImageHeight} via {SelectedScreenshotMode}.");
+                    $"Captured {res.Width}x{res.Height} via {res.Backend} ({SelectedScreenshotMode}).");
             }
             else
             {
                 HasCaptureWarning = true;
-                CaptureWarningText = res.Notes;
-                CaptureStatusText = "Screenshot capture failed.";
+                CaptureWarningText = $"Screenshot failed/rejected ({res.Backend}): {res.ErrorMessage ?? res.Notes}. Try another backend or SelectedRegion.";
+                CaptureStatusText = "Screenshot rejected or failed.";
+                GenerationStatus = "Screenshot warning";
             }
         }
         finally
@@ -580,7 +628,7 @@ public sealed class OverlayViewModel : ObservableObject
     private async Task RunRegionOcrFallbackAsync()
     {
         SelectedScreenshotMode = ScreenshotCaptureMode.SelectedRegion;
-        CaptureScreenshot();
+        await CaptureScreenshotAsync();
         if (HasScreenshotAttachment)
         {
             await ExtractOcrFromScreenshotAsync();

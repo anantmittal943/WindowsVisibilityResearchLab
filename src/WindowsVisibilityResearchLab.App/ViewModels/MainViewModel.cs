@@ -28,6 +28,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private readonly IProcessInspectorService _processInspector;
     private readonly ISecurityObservabilityService _securityService;
     private readonly IPackagingInspectorService _packagingService;
+    private readonly ITextCaptureService _textCaptureService;
+    private readonly ICdpService _cdpService;
+    private readonly IScreenshotBackendService _screenshotBackendService;
 
     private OverlayWindow? _overlayWindow;
     private ControlledSampleWindow? _behaviorSampleWindow;
@@ -79,6 +82,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     private string _selectedLogLevelFilter = "All";
     private string _reportStatusMessage = string.Empty;
 
+    // Capture Testing Lab state
+    private string _labTextPreview = "Run any text capture method to inspect extracted output.";
+    private BitmapImage? _labImagePreview;
+    private byte[]? _labLastImagePng;
+    private string _labCaptureStatus = "Ready to test capture backends.";
+
     public MainViewModel(
         IServiceProvider services,
         LabPaths paths,
@@ -93,7 +102,10 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         RawInputHotkeyBackend rawInputBackend,
         IProcessInspectorService processInspector,
         ISecurityObservabilityService securityService,
-        IPackagingInspectorService packagingService)
+        IPackagingInspectorService packagingService,
+        ITextCaptureService textCaptureService,
+        ICdpService cdpService,
+        IScreenshotBackendService screenshotBackendService)
     {
         _services = services;
         _paths = paths;
@@ -109,6 +121,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         _processInspector = processInspector;
         _securityService = securityService;
         _packagingService = packagingService;
+        _textCaptureService = textCaptureService;
+        _cdpService = cdpService;
+        _screenshotBackendService = screenshotBackendService;
 
         _logger.LogAdded += OnLogAdded;
         _runner.StatusChanged += (_, args) =>
@@ -149,8 +164,11 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         "7. .NET Packaging Lab",
         "8. Security Observability",
         "9. Settings & DPAPI",
-        "10. Logs and Reports"
+        "10. Logs and Reports",
+        "11. Capture Testing Lab"
     ];
+
+    public ObservableCollection<CaptureAttemptReport> CaptureAttempts { get; } = [];
 
     public ObservableCollection<MonitorInfoDto> Monitors { get; } = [];
     public ObservableCollection<ExperimentResult> ExperimentHistory { get; } = [];
@@ -223,6 +241,9 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         set { if (SetProperty(ref _selectedLogLevelFilter, value)) RefreshLogs(); }
     }
     public string ReportStatusMessage { get => _reportStatusMessage; set => SetProperty(ref _reportStatusMessage, value); }
+    public string LabTextPreview { get => _labTextPreview; set => SetProperty(ref _labTextPreview, value); }
+    public BitmapImage? LabImagePreview { get => _labImagePreview; set => SetProperty(ref _labImagePreview, value); }
+    public string LabCaptureStatus { get => _labCaptureStatus; set => SetProperty(ref _labCaptureStatus, value); }
 
     // Commands
     public RelayCommand RefreshEnvironmentCommand { get; private set; } = null!;
@@ -262,6 +283,12 @@ public sealed class MainViewModel : ObservableObject, IDisposable
     public AsyncRelayCommand ExportLogsMdCommand { get; private set; } = null!;
     public AsyncRelayCommand ExportLatestReportJsonCommand { get; private set; } = null!;
     public AsyncRelayCommand ExportLatestReportMdCommand { get; private set; } = null!;
+
+    public AsyncRelayCommand TestCdpConnectionCommand { get; private set; } = null!;
+    public RelayCommand LaunchCdpChromeCommand { get; private set; } = null!;
+    public AsyncRelayCommand TestTextBackendCommand { get; private set; } = null!;
+    public AsyncRelayCommand TestScreenshotBackendCommand { get; private set; } = null!;
+    public AsyncRelayCommand ExportCaptureDiagnosticsCommand { get; private set; } = null!;
 
     public void SetMainWindowHandle(nint hwnd)
     {
@@ -441,6 +468,78 @@ public sealed class MainViewModel : ObservableObject, IDisposable
         ExportLogsMdCommand = new AsyncRelayCommand(_ => ExportLogsAsync(isJson: false));
         ExportLatestReportJsonCommand = new AsyncRelayCommand(_ => ExportLatestResultAsync(isJson: true));
         ExportLatestReportMdCommand = new AsyncRelayCommand(_ => ExportLatestResultAsync(isJson: false));
+
+        TestCdpConnectionCommand = new AsyncRelayCommand(async _ =>
+        {
+            int port = _settingsService.Current.Capture.CdpRemoteDebuggingPort;
+            var (avail, ver, err) = await _cdpService.CheckVersionAsync(port);
+            LabCaptureStatus = avail ? $"CDP Connected on 127.0.0.1:{port}: {ver}" : (err ?? "CDP unavailable");
+        });
+
+        LaunchCdpChromeCommand = new RelayCommand(_ =>
+        {
+            var (_, msg) = _cdpService.LaunchDedicatedChrome(_settingsService.Current.Capture.CdpRemoteDebuggingPort);
+            LabCaptureStatus = msg;
+        });
+
+        TestTextBackendCommand = new AsyncRelayCommand(async p =>
+        {
+            if (!Enum.TryParse<TextCaptureBackendKind>(p?.ToString(), out var kind)) return;
+            LabCaptureStatus = $"Testing text capture backend: {kind}...";
+            var res = await _textCaptureService.CaptureAsync(_mainHwnd, preferredBackend: kind);
+            var d = res.Diagnostics;
+            LabTextPreview = res.Success ? res.Text : $"[{res.SourceDescription}]";
+            LabCaptureStatus = $"{kind}: {(res.Success ? "Success" : "Failed")} ({d.ExtractedCharCount} chars, {d.DurationMs} ms)";
+            CaptureAttempts.Insert(0, new CaptureAttemptReport
+            {
+                Method = kind.ToString(),
+                Browser = d.IsBrowserDetected ? d.ActiveProcessName : "Unknown",
+                ActiveProcess = d.ActiveProcessName,
+                ActiveWindow = d.ActiveWindowTitle,
+                PageUrl = d.PageUrl,
+                PageTitle = d.PageTitle,
+                ExtractedCharacters = d.ExtractedCharCount,
+                DurationMs = d.DurationMs,
+                Result = res.Success ? (res.IsPartial ? "Partial" : "Success") : "Failed",
+                Error = res.Success ? string.Empty : d.FailureReason,
+                TextPreview = LabTextPreview
+            });
+        });
+
+        TestScreenshotBackendCommand = new AsyncRelayCommand(async p =>
+        {
+            if (!Enum.TryParse<ScreenshotBackendKind>(p?.ToString(), out var kind)) return;
+            LabCaptureStatus = $"Testing screenshot backend: {kind}...";
+            await Task.Delay(150);
+            var res = await _screenshotBackendService.CaptureAsync(kind, ScreenshotCaptureMode.ActiveWindow, _mainHwnd);
+            if (res.ImagePng is not null)
+            {
+                _labLastImagePng = res.ImagePng;
+                LabImagePreview = BytesToBitmapImage(res.ImagePng);
+            }
+            LabCaptureStatus = $"{kind}: {(res.Success ? "Success" : "Failed")} ({res.Width}x{res.Height}, {res.DurationMs} ms) — {res.ErrorMessage ?? res.Notes}";
+            CaptureAttempts.Insert(0, new CaptureAttemptReport
+            {
+                Method = kind.ToString(),
+                ActiveWindow = res.TargetTitle,
+                ScreenshotDimensions = $"{res.Width}x{res.Height}",
+                DurationMs = res.DurationMs,
+                Result = res.Success ? "Success" : "Failed",
+                Error = res.ErrorMessage ?? string.Empty
+            });
+        });
+
+        ExportCaptureDiagnosticsCommand = new AsyncRelayCommand(async _ =>
+        {
+            var path = Path.Combine(_reportService.ReportsDirectory, $"capture-lab-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.json");
+            var json = System.Text.Json.JsonSerializer.Serialize(CaptureAttempts.ToList(), new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+            await File.WriteAllTextAsync(path, json);
+            if (_labLastImagePng is not null)
+            {
+                await File.WriteAllBytesAsync(Path.ChangeExtension(path, ".png"), _labLastImagePng);
+            }
+            LabCaptureStatus = $"Exported capture diagnostics to {path}";
+        });
     }
 
     private void RefreshEnvironment()

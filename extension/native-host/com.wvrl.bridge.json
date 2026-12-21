@@ -1,0 +1,9 @@
+{
+  "name": "com.wvrl.bridge",
+  "description": "Windows Visibility Research Lab Native Messaging Bridge",
+  "path": "native_host.cmd",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://REPLACE_WITH_YOUR_EXTENSION_ID/"
+  ]
+}

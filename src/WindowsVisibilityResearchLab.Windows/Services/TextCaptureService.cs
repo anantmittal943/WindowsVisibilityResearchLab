@@ -1,10 +1,7 @@
 using System.Diagnostics;
 using System.IO;
-using System.Net.Http;
-using System.Net.WebSockets;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
-using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using Windows.Graphics.Imaging;
@@ -41,175 +38,452 @@ public sealed class TextCaptureService : ITextCaptureService
 
     private readonly IScreenCaptureService _screenCaptureService;
     private readonly ISettingsService _settingsService;
-    private readonly HttpClient _httpClient;
+    private readonly ICdpService _cdpService;
+    private readonly ExtensionBridgeService _extensionBridge;
 
     public TextCaptureService(
         IScreenCaptureService screenCaptureService,
         ISettingsService settingsService,
-        HttpClient? httpClient = null)
+        ICdpService cdpService,
+        ExtensionBridgeService extensionBridge)
     {
         _screenCaptureService = screenCaptureService;
         _settingsService = settingsService;
-        _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+        _cdpService = cdpService;
+        _extensionBridge = extensionBridge;
     }
+
+    public static bool IsIgnoredShellLabel(string label) => IgnoredShellLabels.Contains(label);
 
     public async Task<(bool Success, string Text, string SourceDescription)> CaptureForegroundTextAsync(
         nint excludeHwnd = 0,
         CancellationToken cancellationToken = default)
     {
-        var res = await CaptureAsync(excludeHwnd, null, cancellationToken).ConfigureAwait(false);
+        var res = await CaptureAsync(excludeHwnd, null, TextCaptureBackendKind.Automatic, cancellationToken).ConfigureAwait(false);
         return (res.Success, res.Text, res.SourceDescription);
     }
 
     public async Task<TextCaptureResult> CaptureAsync(
         nint excludeHwnd = 0,
         byte[]? regionImagePngForOcr = null,
+        TextCaptureBackendKind preferredBackend = TextCaptureBackendKind.Automatic,
         CancellationToken cancellationToken = default)
     {
-        var diag = new CaptureDiagnostics();
+        var sw = Stopwatch.StartNew();
 
         if (regionImagePngForOcr is { Length: > 0 })
         {
-            diag.OcrAttempted = true;
             var (ocrOk, ocrText, ocrErr) = await RunOcrOnPngAsync(regionImagePngForOcr, cancellationToken).ConfigureAwait(false);
-            diag.ExtractedCharCount = ocrText.Length;
-            diag.SourceUsed = ocrOk ? TextCaptureSource.Ocr : TextCaptureSource.None;
-            diag.FailureReason = ocrErr ?? string.Empty;
-            diag.EditorDetected = LooksLikeCode(ocrText);
-            diag.EditorExtractionPartial = diag.EditorDetected;
+            var ocrDiag = new CaptureDiagnostics
+            {
+                OcrAttempted = true,
+                ExtractedCharCount = ocrText.Length,
+                DurationMs = sw.ElapsedMilliseconds,
+                SourceUsed = ocrOk ? TextCaptureSource.Ocr : TextCaptureSource.None,
+                FailureReason = ocrErr ?? string.Empty,
+                EditorDetected = LooksLikeCode(ocrText),
+                EditorExtractionPartial = LooksLikeCode(ocrText)
+            };
 
             return new TextCaptureResult
             {
                 Success = ocrOk,
+                IsPartial = ocrDiag.EditorExtractionPartial,
                 Text = ocrText,
-                SourceUsed = diag.SourceUsed,
-                SourceDescription = ocrOk ? "Selected Region OCR" : (ocrErr ?? "OCR failed."),
-                Diagnostics = diag
+                SourceUsed = ocrDiag.SourceUsed,
+                SourceDescription = ocrOk ? "Selected Region Windows OCR" : (ocrErr ?? "OCR failed."),
+                Diagnostics = ocrDiag
             };
         }
 
         var (targetHwnd, windowTitle, processName) = FindTargetWindow(excludeHwnd);
-        diag.ActiveWindowTitle = windowTitle;
-        diag.ActiveProcessName = processName;
-        diag.IsBrowserDetected = BrowserProcessNames.Contains(processName);
+        bool isBrowser = BrowserProcessNames.Contains(processName);
+        int cdpPort = _settingsService.Current.Capture.CdpRemoteDebuggingPort;
 
-        // Layer 1: Chromium DOM extraction via CDP (if browser detected)
-        if (diag.IsBrowserDetected)
+        if (preferredBackend != TextCaptureBackendKind.Automatic)
         {
-            int cdpPort = _settingsService.Current.Capture.CdpRemoteDebuggingPort;
-            var cdpResult = await TryExtractViaCdpAsync(cdpPort, windowTitle, diag, cancellationToken).ConfigureAwait(false);
-            if (cdpResult is not null && cdpResult.Success)
+            return await ExecuteSingleBackendAsync(preferredBackend, targetHwnd, windowTitle, processName, isBrowser, cdpPort, sw, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        // Automatic fallback pipeline: CDP -> Chrome Extension -> UIA -> MSAA -> Windows OCR
+        var combinedDiag = new CaptureDiagnostics
+        {
+            ActiveWindowTitle = windowTitle,
+            ActiveProcessName = processName,
+            IsBrowserDetected = isBrowser
+        };
+
+        if (isBrowser)
+        {
+            var cdpRes = await _cdpService.ExtractActivePageAsync(cdpPort, windowTitle, cancellationToken).ConfigureAwait(false);
+            combinedDiag.CdpAvailable = cdpRes.Diagnostics.CdpAvailable;
+            if (cdpRes.Success)
             {
-                return cdpResult;
+                cdpRes.Diagnostics.ActiveProcessName = processName;
+                return cdpRes;
+            }
+
+            var extRes = _extensionBridge.ReadLatestTextCapture();
+            if (extRes.Success)
+            {
+                extRes.Diagnostics.ActiveProcessName = processName;
+                return extRes;
             }
         }
 
-        // Layer 2: UI Automation (filtering out browser shell & window-title-only noise)
-        if (targetHwnd != nint.Zero)
+        var uiaRes = await RunUiaBackendAsync(targetHwnd, windowTitle, processName, cancellationToken).ConfigureAwait(false);
+        combinedDiag.UiaResultSummary = uiaRes.Diagnostics.UiaResultSummary;
+        combinedDiag.EditorDetected |= uiaRes.Diagnostics.EditorDetected;
+        if (uiaRes.Success)
         {
-            var (uiaText, editorFound) = await Task.Run(
-                () => ExtractViaUiAutomation(targetHwnd, windowTitle, cancellationToken),
-                cancellationToken).ConfigureAwait(false);
-
-            diag.EditorDetected |= editorFound;
-
-            if (IsMeaningfulContent(uiaText, windowTitle))
-            {
-                diag.UiaResultSummary = $"Extracted {uiaText.Length} chars via UIA";
-                diag.ExtractedCharCount = uiaText.Length;
-                diag.SourceUsed = TextCaptureSource.UiAutomation;
-
-                return new TextCaptureResult
-                {
-                    Success = true,
-                    Text = uiaText,
-                    PageTitle = windowTitle,
-                    SourceUsed = TextCaptureSource.UiAutomation,
-                    SourceDescription = $"Accessibility / UI Automation ({processName})",
-                    Diagnostics = diag
-                };
-            }
-
-            diag.UiaResultSummary = string.IsNullOrWhiteSpace(uiaText)
-                ? "UIA returned no meaningful text (browser shell or canvas-rendered content)."
-                : $"UIA returned shell/title text only ({uiaText.Length} chars).";
-        }
-        else
-        {
-            diag.UiaResultSummary = "No active non-overlay target window found.";
+            uiaRes.Diagnostics.CdpAvailable = combinedDiag.CdpAvailable;
+            return uiaRes;
         }
 
-        // Layer 3: Active Window OCR fallback (never runs blindly on full desktop)
-        if (targetHwnd != nint.Zero && Win32Methods.GetWindowRect(targetHwnd, out var rect))
+        var msaaRes = await Task.Run(() => MsaaTextCaptureBackend.Extract(targetHwnd, windowTitle, processName), cancellationToken)
+            .ConfigureAwait(false);
+        if (msaaRes.Success)
         {
-            diag.OcrAttempted = true;
-            int w = Math.Max(1, rect.Right - rect.Left);
-            int h = Math.Max(1, rect.Bottom - rect.Top);
-            var snap = _screenCaptureService.CaptureRegionOrWindow(
-                CaptureMethod.PrintWindow,
-                targetHwnd,
-                rect.Left, rect.Top, w, h,
-                DisplayAffinityMode.None);
-
-            if (!snap.CaptureSucceeded || snap.ImagePng is null)
-            {
-                snap = _screenCaptureService.CaptureRegionOrWindow(
-                    CaptureMethod.DesktopBitBlt,
-                    targetHwnd,
-                    rect.Left, rect.Top, w, h,
-                    DisplayAffinityMode.None);
-            }
-
-            if (snap.CaptureSucceeded && snap.ImagePng is not null)
-            {
-                var (ocrOk, ocrText, ocrErr) = await RunOcrOnPngAsync(snap.ImagePng, cancellationToken).ConfigureAwait(false);
-                if (ocrOk && IsMeaningfulContent(ocrText, windowTitle))
-                {
-                    diag.ExtractedCharCount = ocrText.Length;
-                    diag.SourceUsed = TextCaptureSource.Ocr;
-                    diag.EditorDetected |= LooksLikeCode(ocrText);
-                    if (diag.EditorDetected)
-                    {
-                        diag.EditorExtractionPartial = true;
-                    }
-
-                    return new TextCaptureResult
-                    {
-                        Success = true,
-                        Text = ocrText,
-                        PageTitle = windowTitle,
-                        SourceUsed = TextCaptureSource.Ocr,
-                        SourceDescription = diag.EditorDetected
-                            ? $"Windows OCR ({processName}) — code editor text may be partial"
-                            : $"Windows OCR ({processName})",
-                        Diagnostics = diag
-                    };
-                }
-
-                if (!string.IsNullOrWhiteSpace(ocrErr))
-                {
-                    diag.FailureReason = ocrErr;
-                }
-            }
+            msaaRes.Diagnostics.CdpAvailable = combinedDiag.CdpAvailable;
+            msaaRes.Diagnostics.UiaResultSummary = combinedDiag.UiaResultSummary;
+            return msaaRes;
         }
 
-        // Final check: do not silently return just the browser window title as "success"
-        diag.IsTitleOnlyWarning = !string.IsNullOrWhiteSpace(windowTitle);
-        diag.SourceUsed = TextCaptureSource.None;
-        if (string.IsNullOrWhiteSpace(diag.FailureReason))
+        var ocrWindowRes = await RunActiveWindowOcrAsync(targetHwnd, windowTitle, processName, cancellationToken).ConfigureAwait(false);
+        combinedDiag.OcrAttempted = true;
+        if (ocrWindowRes.Success)
         {
-            diag.FailureReason = diag.IsBrowserDetected
-                ? "Browser page content was not exposed via CDP (launch Chrome/Edge with --remote-debugging-port=9222) or UIA, and OCR extracted no meaningful text. Use Selected Region Screenshot + OCR instead."
-                : "No meaningful text could be extracted from the active window.";
+            ocrWindowRes.Diagnostics.CdpAvailable = combinedDiag.CdpAvailable;
+            ocrWindowRes.Diagnostics.UiaResultSummary = combinedDiag.UiaResultSummary;
+            return ocrWindowRes;
         }
+
+        combinedDiag.DurationMs = sw.ElapsedMilliseconds;
+        combinedDiag.IsTitleOnlyWarning = !string.IsNullOrWhiteSpace(windowTitle);
+        combinedDiag.FailureReason = isBrowser
+            ? "CDP unavailable (port " + cdpPort + "), UIA/MSAA saw only browser shell ('" + windowTitle + "'), and window OCR returned no readable text. Launch CDP Chrome or use Selected Region Screenshot."
+            : "UIA, MSAA, and active-window OCR returned no readable text.";
 
         return new TextCaptureResult
         {
             Success = false,
-            Text = string.Empty,
             PageTitle = windowTitle,
             SourceUsed = TextCaptureSource.None,
+            SourceDescription = combinedDiag.FailureReason,
+            Diagnostics = combinedDiag
+        };
+    }
+
+    private async Task<TextCaptureResult> ExecuteSingleBackendAsync(
+        TextCaptureBackendKind backend,
+        nint targetHwnd,
+        string windowTitle,
+        string processName,
+        bool isBrowser,
+        int cdpPort,
+        Stopwatch sw,
+        CancellationToken cancellationToken)
+    {
+        return backend switch
+        {
+            TextCaptureBackendKind.Cdp => await _cdpService.ExtractActivePageAsync(cdpPort, windowTitle, cancellationToken).ConfigureAwait(false),
+            TextCaptureBackendKind.ChromeExtension => _extensionBridge.ReadLatestTextCapture(),
+            TextCaptureBackendKind.UiAutomation => await RunUiaBackendAsync(targetHwnd, windowTitle, processName, cancellationToken).ConfigureAwait(false),
+            TextCaptureBackendKind.Msaa => await Task.Run(() => MsaaTextCaptureBackend.Extract(targetHwnd, windowTitle, processName), cancellationToken).ConfigureAwait(false),
+            TextCaptureBackendKind.WindowsOcr => await RunActiveWindowOcrAsync(targetHwnd, windowTitle, processName, cancellationToken).ConfigureAwait(false),
+            TextCaptureBackendKind.TesseractOcr => await RunExternalCliOcrAsync(targetHwnd, windowTitle, processName, isTesseract: true, sw, cancellationToken).ConfigureAwait(false),
+            TextCaptureBackendKind.PaddleOcr => await RunExternalCliOcrAsync(targetHwnd, windowTitle, processName, isTesseract: false, sw, cancellationToken).ConfigureAwait(false),
+            TextCaptureBackendKind.Clipboard => await ReadClipboardExplicitAsync(windowTitle, processName, sw).ConfigureAwait(false),
+            _ => new TextCaptureResult { Success = false, SourceDescription = "Unsupported backend." }
+        };
+    }
+
+    private async Task<TextCaptureResult> RunUiaBackendAsync(
+        nint targetHwnd,
+        string windowTitle,
+        string processName,
+        CancellationToken cancellationToken)
+    {
+        var sw = Stopwatch.StartNew();
+        var diag = new CaptureDiagnostics
+        {
+            ActiveWindowTitle = windowTitle,
+            ActiveProcessName = processName,
+            IsBrowserDetected = BrowserProcessNames.Contains(processName)
+        };
+
+        if (targetHwnd == nint.Zero)
+        {
+            diag.UiaResultSummary = "No active non-overlay target window found.";
+            diag.FailureReason = diag.UiaResultSummary;
+            diag.DurationMs = sw.ElapsedMilliseconds;
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        var (uiaText, editorFound) = await Task.Run(
+            () => ExtractViaUiAutomation(targetHwnd, windowTitle, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+
+        diag.EditorDetected = editorFound;
+        diag.DurationMs = sw.ElapsedMilliseconds;
+        diag.ExtractedCharCount = uiaText.Length;
+
+        if (IsMeaningfulContent(uiaText, windowTitle))
+        {
+            diag.UiaResultSummary = $"Extracted {uiaText.Length} chars via UIA (ControlView + RawView)";
+            diag.SourceUsed = TextCaptureSource.UiAutomation;
+            return new TextCaptureResult
+            {
+                Success = true,
+                Text = uiaText,
+                PageTitle = windowTitle,
+                SourceUsed = TextCaptureSource.UiAutomation,
+                SourceDescription = $"UI Automation ({processName})",
+                Diagnostics = diag
+            };
+        }
+
+        diag.IsTitleOnlyWarning = !string.IsNullOrWhiteSpace(windowTitle);
+        diag.UiaResultSummary = "UIA saw only browser shell / window title ('Chrome Legacy Window' or empty renderer tree).";
+        diag.FailureReason = diag.UiaResultSummary;
+        return new TextCaptureResult
+        {
+            Success = false,
+            PageTitle = windowTitle,
+            SourceUsed = TextCaptureSource.WindowTitleOnly,
             SourceDescription = diag.FailureReason,
+            Diagnostics = diag
+        };
+    }
+
+    private async Task<TextCaptureResult> RunActiveWindowOcrAsync(
+        nint targetHwnd,
+        string windowTitle,
+        string processName,
+        CancellationToken cancellationToken)
+    {
+        var sw = Stopwatch.StartNew();
+        var diag = new CaptureDiagnostics
+        {
+            ActiveWindowTitle = windowTitle,
+            ActiveProcessName = processName,
+            IsBrowserDetected = BrowserProcessNames.Contains(processName),
+            OcrAttempted = true
+        };
+
+        if (targetHwnd == nint.Zero || !Win32Methods.GetWindowRect(targetHwnd, out var rect))
+        {
+            diag.FailureReason = "No valid target window bounds for active-window OCR.";
+            diag.DurationMs = sw.ElapsedMilliseconds;
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        int w = Math.Max(1, rect.Right - rect.Left);
+        int h = Math.Max(1, rect.Bottom - rect.Top);
+
+        // Prefer BitBlt screen region of the target window to avoid black GPU PrintWindow frames on Chrome
+        var snap = _screenCaptureService.CaptureRegionOrWindow(
+            CaptureMethod.DesktopBitBlt,
+            targetHwnd,
+            rect.Left, rect.Top, w, h,
+            DisplayAffinityMode.None);
+
+        if (!snap.CaptureSucceeded || snap.ImagePng is null)
+        {
+            diag.FailureReason = $"Window capture for OCR failed: {snap.Notes}";
+            diag.DurationMs = sw.ElapsedMilliseconds;
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        var analysis = ImageContentValidator.AnalyzePng(snap.ImagePng);
+        if (analysis.IsLikelyBlackOrBlank)
+        {
+            diag.FailureReason = $"Captured window image was black/blank ({analysis.Summary}); OCR aborted.";
+            diag.DurationMs = sw.ElapsedMilliseconds;
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        var (ocrOk, ocrText, ocrErr) = await RunOcrOnPngAsync(snap.ImagePng, cancellationToken).ConfigureAwait(false);
+        diag.DurationMs = sw.ElapsedMilliseconds;
+        diag.ExtractedCharCount = ocrText.Length;
+
+        if (ocrOk && IsMeaningfulContent(ocrText, windowTitle))
+        {
+            diag.SourceUsed = TextCaptureSource.Ocr;
+            diag.EditorDetected = LooksLikeCode(ocrText);
+            diag.EditorExtractionPartial = diag.EditorDetected;
+            return new TextCaptureResult
+            {
+                Success = true,
+                IsPartial = diag.EditorExtractionPartial,
+                Text = ocrText,
+                PageTitle = windowTitle,
+                SourceUsed = TextCaptureSource.Ocr,
+                SourceDescription = diag.EditorDetected
+                    ? $"Windows OCR ({processName}) — code editor text may be partial"
+                    : $"Windows OCR ({processName})",
+                Diagnostics = diag
+            };
+        }
+
+        diag.FailureReason = ocrErr ?? "Windows OCR returned no meaningful text.";
+        return new TextCaptureResult
+        {
+            Success = false,
+            PageTitle = windowTitle,
+            SourceDescription = diag.FailureReason,
+            Diagnostics = diag
+        };
+    }
+
+    private async Task<TextCaptureResult> RunExternalCliOcrAsync(
+        nint targetHwnd,
+        string windowTitle,
+        string processName,
+        bool isTesseract,
+        Stopwatch sw,
+        CancellationToken cancellationToken)
+    {
+        var diag = new CaptureDiagnostics
+        {
+            ActiveWindowTitle = windowTitle,
+            ActiveProcessName = processName,
+            OcrAttempted = true
+        };
+
+        string exeName = isTesseract ? "tesseract.exe" : "paddleocr.exe";
+        string? exePath = FindOnPath(exeName);
+        if (exePath is null && isTesseract)
+        {
+            var progFiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Tesseract-OCR", "tesseract.exe");
+            if (File.Exists(progFiles)) exePath = progFiles;
+        }
+
+        if (exePath is null)
+        {
+            diag.DurationMs = sw.ElapsedMilliseconds;
+            diag.FailureReason = isTesseract
+                ? "Tesseract OCR not installed (tesseract.exe not found in PATH or Program Files\\Tesseract-OCR)."
+                : "PaddleOCR CLI not installed (paddleocr.exe not found in PATH). Use Windows OCR instead.";
+            return new TextCaptureResult
+            {
+                Success = false,
+                SourceUsed = TextCaptureSource.None,
+                SourceDescription = diag.FailureReason,
+                Diagnostics = diag
+            };
+        }
+
+        if (targetHwnd == nint.Zero || !Win32Methods.GetWindowRect(targetHwnd, out var rect))
+        {
+            diag.FailureReason = "No target window bounds for OCR.";
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        var snap = _screenCaptureService.CaptureRegionOrWindow(
+            CaptureMethod.DesktopBitBlt,
+            targetHwnd,
+            rect.Left, rect.Top,
+            Math.Max(1, rect.Right - rect.Left),
+            Math.Max(1, rect.Bottom - rect.Top),
+            DisplayAffinityMode.None);
+
+        if (!snap.CaptureSucceeded || snap.ImagePng is null)
+        {
+            diag.FailureReason = "Failed to capture window image for external OCR.";
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        var tempPng = Path.Combine(Path.GetTempPath(), $"wvrl_ocr_{Guid.NewGuid():N}.png");
+        try
+        {
+            await File.WriteAllBytesAsync(tempPng, snap.ImagePng, cancellationToken).ConfigureAwait(false);
+            var psi = new ProcessStartInfo
+            {
+                FileName = exePath,
+                Arguments = isTesseract ? $"\"{tempPng}\" stdout" : $"--image_dir \"{tempPng}\"",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null)
+            {
+                diag.FailureReason = $"Failed to launch {exeName}.";
+                return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+            }
+            var output = await proc.StandardOutput.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+            diag.DurationMs = sw.ElapsedMilliseconds;
+
+            var trimmed = output.Trim();
+            diag.ExtractedCharCount = trimmed.Length;
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                diag.FailureReason = $"{exeName} returned empty text.";
+                return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+            }
+
+            diag.SourceUsed = isTesseract ? TextCaptureSource.TesseractOcr : TextCaptureSource.PaddleOcr;
+            return new TextCaptureResult
+            {
+                Success = true,
+                Text = trimmed,
+                PageTitle = windowTitle,
+                SourceUsed = diag.SourceUsed,
+                SourceDescription = $"{(isTesseract ? "Tesseract" : "PaddleOCR")} ({processName})",
+                Diagnostics = diag
+            };
+        }
+        finally
+        {
+            if (File.Exists(tempPng)) File.Delete(tempPng);
+        }
+    }
+
+    private static async Task<TextCaptureResult> ReadClipboardExplicitAsync(
+        string windowTitle,
+        string processName,
+        Stopwatch sw)
+    {
+        var diag = new CaptureDiagnostics
+        {
+            ActiveWindowTitle = windowTitle,
+            ActiveProcessName = processName
+        };
+
+        string? clipboardText = null;
+        if (Application.Current?.Dispatcher is not null)
+        {
+            await Application.Current.Dispatcher.InvokeAsync(() =>
+            {
+                if (Clipboard.ContainsText())
+                {
+                    clipboardText = Clipboard.GetText();
+                }
+            });
+        }
+
+        diag.DurationMs = sw.ElapsedMilliseconds;
+        var text = clipboardText?.Trim() ?? string.Empty;
+        diag.ExtractedCharCount = text.Length;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            diag.FailureReason = "Clipboard does not contain text. Copy text with Ctrl+C first, then click Clipboard capture.";
+            return new TextCaptureResult { Success = false, SourceDescription = diag.FailureReason, Diagnostics = diag };
+        }
+
+        diag.SourceUsed = TextCaptureSource.Clipboard;
+        return new TextCaptureResult
+        {
+            Success = true,
+            Text = text,
+            PageTitle = windowTitle,
+            SourceUsed = TextCaptureSource.Clipboard,
+            SourceDescription = "Explicit Clipboard Capture",
             Diagnostics = diag
         };
     }
@@ -245,186 +519,12 @@ public sealed class TextCaptureService : ITextCaptureService
 
             var text = sb.ToString().Trim();
             return string.IsNullOrWhiteSpace(text)
-                ? (false, string.Empty, "OCR completed but no readable text was detected.")
+                ? (false, string.Empty, "Windows OCR completed but no readable text was detected.")
                 : (true, text, null);
         }
         catch (Exception ex)
         {
             return (false, string.Empty, $"OCR error: {ex.Message}");
-        }
-    }
-
-    private async Task<TextCaptureResult?> TryExtractViaCdpAsync(
-        int port,
-        string windowTitle,
-        CaptureDiagnostics diag,
-        CancellationToken cancellationToken)
-    {
-        if (port <= 0)
-        {
-            diag.CdpAvailable = false;
-            return null;
-        }
-
-        try
-        {
-            using var resp = await _httpClient.GetAsync($"http://127.0.0.1:{port}/json", cancellationToken)
-                .ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode)
-            {
-                diag.CdpAvailable = false;
-                return null;
-            }
-
-            var json = await resp.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
-
-            string? wsUrl = null;
-            foreach (var item in doc.RootElement.EnumerateArray())
-            {
-                var type = item.TryGetProperty("type", out var t) ? t.GetString() : null;
-                if (!string.Equals(type, "page", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                var title = item.TryGetProperty("title", out var titleProp) ? titleProp.GetString() ?? string.Empty : string.Empty;
-                var ws = item.TryGetProperty("webSocketDebuggerUrl", out var wsProp) ? wsProp.GetString() : null;
-                if (string.IsNullOrWhiteSpace(ws))
-                {
-                    continue;
-                }
-
-                wsUrl ??= ws;
-                if (!string.IsNullOrWhiteSpace(windowTitle) &&
-                    windowTitle.Contains(title, StringComparison.OrdinalIgnoreCase))
-                {
-                    wsUrl = ws;
-                    break;
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(wsUrl))
-            {
-                diag.CdpAvailable = false;
-                return null;
-            }
-
-            diag.CdpAvailable = true;
-            using var socket = new ClientWebSocket();
-            await socket.ConnectAsync(new Uri(wsUrl), cancellationToken).ConfigureAwait(false);
-
-            const string jsExpr = """
-                (() => {
-                  const title = document.title || '';
-                  const bodyText = (document.body && document.body.innerText) ? document.body.innerText.trim() : '';
-                  let code = '';
-                  let editorDetected = false;
-                  try {
-                    if (window.monaco && monaco.editor && monaco.editor.getModels) {
-                      const models = monaco.editor.getModels();
-                      if (models.length > 0) {
-                        editorDetected = true;
-                        code = models.map(m => m.getValue()).join('\n---\n');
-                      }
-                    }
-                    if (!code) {
-                      const cm = document.querySelector('.CodeMirror');
-                      if (cm && cm.CodeMirror) { editorDetected = true; code = cm.CodeMirror.getValue(); }
-                    }
-                    if (!code) {
-                      const cm6 = document.querySelector('.cm-content');
-                      if (cm6) { editorDetected = true; code = cm6.innerText; }
-                    }
-                    if (!code) {
-                      const ta = document.querySelector('textarea');
-                      if (ta && ta.value) { editorDetected = true; code = ta.value; }
-                    }
-                  } catch (e) {}
-                  return JSON.stringify({ title, bodyText, code, editorDetected });
-                })()
-                """;
-
-            var rpcPayload = JsonSerializer.Serialize(new
-            {
-                id = 1,
-                method = "Runtime.evaluate",
-                @params = new { expression = jsExpr, returnByValue = true }
-            });
-
-            var bytes = Encoding.UTF8.GetBytes(rpcPayload);
-            await socket.SendAsync(bytes, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
-
-            var buffer = new byte[64 * 1024];
-            var sb = new StringBuilder();
-            while (socket.State == WebSocketState.Open)
-            {
-                var recv = await socket.ReceiveAsync(buffer, cancellationToken).ConfigureAwait(false);
-                sb.Append(Encoding.UTF8.GetString(buffer, 0, recv.Count));
-                if (recv.EndOfMessage)
-                {
-                    break;
-                }
-            }
-
-            using var rpcDoc = JsonDocument.Parse(sb.ToString());
-            var valStr = rpcDoc.RootElement
-                .GetProperty("result")
-                .GetProperty("result")
-                .GetProperty("value")
-                .GetString();
-
-            if (string.IsNullOrWhiteSpace(valStr))
-            {
-                return null;
-            }
-
-            using var extractedDoc = JsonDocument.Parse(valStr);
-            var root = extractedDoc.RootElement;
-            var pageTitle = root.GetProperty("title").GetString() ?? windowTitle;
-            var bodyText = root.GetProperty("bodyText").GetString() ?? string.Empty;
-            var code = root.GetProperty("code").GetString() ?? string.Empty;
-            diag.EditorDetected = root.GetProperty("editorDetected").GetBoolean();
-
-            var combined = new StringBuilder();
-            if (!string.IsNullOrWhiteSpace(bodyText))
-            {
-                combined.AppendLine(bodyText.Length > 8000 ? bodyText[..8000] : bodyText);
-            }
-            if (!string.IsNullOrWhiteSpace(code))
-            {
-                combined.AppendLine();
-                combined.AppendLine("```");
-                combined.AppendLine(code.Length > 6000 ? code[..6000] : code);
-                combined.AppendLine("```");
-            }
-
-            var finalStr = combined.ToString().Trim();
-            if (!IsMeaningfulContent(finalStr, pageTitle))
-            {
-                return null;
-            }
-
-            diag.ExtractedCharCount = finalStr.Length;
-            diag.SourceUsed = TextCaptureSource.BrowserDom;
-            return new TextCaptureResult
-            {
-                Success = true,
-                Text = finalStr,
-                PageTitle = pageTitle,
-                SourceUsed = TextCaptureSource.BrowserDom,
-                SourceDescription = $"Browser DOM (CDP port {port}) — {pageTitle}",
-                Diagnostics = diag
-            };
-        }
-        catch
-        {
-            diag.CdpAvailable = false;
-            return null;
         }
     }
 
@@ -453,11 +553,22 @@ public sealed class TextCaptureService : ITextCaptureService
     private static bool LooksLikeCode(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return false;
-        return text.Contains('{') && text.Contains('}')
+        return (text.Contains('{') && text.Contains('}'))
             || text.Contains("def ")
             || text.Contains("public static")
             || text.Contains("#include")
             || text.Contains("function ");
+    }
+
+    private static string? FindOnPath(string exeName)
+    {
+        var pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(dir.Trim(), exeName);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
     }
 
     private static (nint Hwnd, string Title, string ProcessName) FindTargetWindow(nint excludeHwnd)
@@ -544,7 +655,8 @@ public sealed class TextCaptureService : ITextCaptureService
                 seen.Add(windowTitle.Trim());
             }
 
-            WalkElements(root, sb, seen, ref editorDetected, depth: 0, maxDepth: 8, refCount: 0, cancellationToken);
+            // Walk RawView to reach Chromium's internal render elements when exposed
+            WalkElements(root, TreeWalker.RawViewWalker, sb, seen, ref editorDetected, depth: 0, maxDepth: 9, refCount: 0, cancellationToken);
             return (sb.ToString().Trim(), editorDetected);
         }
         catch
@@ -555,6 +667,7 @@ public sealed class TextCaptureService : ITextCaptureService
 
     private static int WalkElements(
         AutomationElement element,
+        TreeWalker walker,
         StringBuilder sb,
         HashSet<string> seen,
         ref bool editorDetected,
@@ -563,7 +676,7 @@ public sealed class TextCaptureService : ITextCaptureService
         int refCount,
         CancellationToken cancellationToken)
     {
-        if (depth > maxDepth || refCount > 350 || cancellationToken.IsCancellationRequested || sb.Length > 12000)
+        if (depth > maxDepth || refCount > 400 || cancellationToken.IsCancellationRequested || sb.Length > 12000)
         {
             return refCount;
         }
@@ -594,11 +707,11 @@ public sealed class TextCaptureService : ITextCaptureService
                 }
             }
 
-            var child = TreeWalker.ContentViewWalker.GetFirstChild(element);
-            while (child is not null && refCount <= 350 && !cancellationToken.IsCancellationRequested)
+            var child = walker.GetFirstChild(element);
+            while (child is not null && refCount <= 400 && !cancellationToken.IsCancellationRequested)
             {
-                refCount = WalkElements(child, sb, seen, ref editorDetected, depth + 1, maxDepth, refCount, cancellationToken);
-                child = TreeWalker.ContentViewWalker.GetNextSibling(child);
+                refCount = WalkElements(child, walker, sb, seen, ref editorDetected, depth + 1, maxDepth, refCount, cancellationToken);
+                child = walker.GetNextSibling(child);
             }
         }
         catch
